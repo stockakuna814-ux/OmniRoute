@@ -15,6 +15,8 @@ const coreDb = await import("../../src/lib/db/core.ts");
 const { getUsageHistory } = await import("../../src/lib/usage/usageHistory.ts");
 const { recordStreamingUsageStats } =
   await import("../../open-sse/handlers/chatCore/streamingUsageStats.ts");
+const { setConnectionTokenLimits, getConnectionTokenUsage, __resetTokenBucketsForTests } =
+  await import("../../open-sse/services/rateLimitManager/tokenBuckets.ts");
 
 function baseCtx(overrides: Record<string, unknown> = {}) {
   return {
@@ -100,4 +102,28 @@ test("non-200 stream persists a failure row (success=false, status string)", asy
   assert.equal(row.success, false);
   assert.equal(row.status, "503");
   assert.equal(row.errorCode, "upstream_5xx");
+});
+
+test("stream usage debits the connection TPM/TPD buckets, partial usage included", () => {
+  __resetTokenBucketsForTests();
+  setConnectionTokenLimits("conn-tpm", { tpm: 10_000, tpd: 100_000 });
+  recordStreamingUsageStats(
+    { prompt_tokens: 40, completion_tokens: 10 },
+    baseCtx({ provider: "stpm-prov", connectionId: "conn-tpm", apiKeyInfo: null })
+  );
+  recordStreamingUsageStats(
+    null,
+    baseCtx({
+      provider: "stpm-prov",
+      connectionId: "conn-tpm",
+      apiKeyInfo: null,
+      streamStatus: 499,
+      partialUsage: { prompt_tokens: 7, completion_tokens: 3 },
+    })
+  );
+  assert.deepEqual(getConnectionTokenUsage("conn-tpm"), {
+    tpm: { used: 60, limit: 10_000 },
+    tpd: { used: 60, limit: 100_000 },
+  });
+  __resetTokenBucketsForTests();
 });

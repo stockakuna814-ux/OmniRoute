@@ -16,6 +16,7 @@ import { formatUsageLog } from "@/lib/usage/tokenAccounting";
 import { isRegisteredFeatureFlagEnabled } from "../../utils/registeredFeatureFlag.ts";
 import { COLORS } from "../../utils/stream.ts";
 import { recordTokenUsage } from "../../services/tokenLimitCounter.ts";
+import { recordConnectionTokens } from "../../services/rateLimitManager/tokenBuckets.ts";
 import { computeBillableTokens } from "./upstreamTimeouts.ts";
 import { type EffectiveServiceTier } from "./serviceTier.ts";
 import { type AgentContext } from "./agentContext.ts";
@@ -115,4 +116,17 @@ export function recordNonStreamingUsageStats(
   if (ctx.traceEnabled) logUsageTrace(usage, ctx.provider, ctx.connectionId);
   persistUsageRow(usage, ctx);
   recordNonStreamingKeyUsage(usage, ctx);
+  recordNonStreamingConnectionTokens(usage, ctx.connectionId);
+}
+
+/** Debit the connection's TPM/TPD buckets (no-op without a tpm/tpd override). */
+export function recordNonStreamingConnectionTokens(
+  usage: unknown,
+  connectionId: string | null | undefined
+): void {
+  try {
+    recordConnectionTokens(connectionId, computeBillableTokens(usage));
+  } catch {
+    // never block the response on counter recording
+  }
 }

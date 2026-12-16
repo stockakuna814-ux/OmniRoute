@@ -41,6 +41,13 @@ import { enabledConnections } from "./rateLimitManager/protectionState";
 export { isRateLimitEnabled } from "./rateLimitManager/protectionState";
 import { buildOverrideUpdates, loadOverrideMap } from "./rateLimitManager/overrideUpdates";
 import {
+  __resetTokenBucketsForTests,
+  awaitTokenCapacity,
+  loadConnectionTokenLimits,
+  setConnectionTokenLimits,
+} from "./rateLimitManager/tokenBuckets";
+export { getConnectionTokenUsage, recordConnectionTokens } from "./rateLimitManager/tokenBuckets";
+import {
   markLocalRateLimitError,
   RATE_LIMIT_EXECUTION_TIMEOUT_CODE,
   RATE_LIMIT_QUEUE_WEDGED_CODE,
@@ -438,6 +445,7 @@ export async function initializeRateLimits() {
     // an entry in either providerQuotaOverrides or PROVIDER_DEFAULT_RATE_LIMITS.
     setProviderQuotaOverrides(resilience.providerQuotaOverrides);
     loadOverrideMap(connectionRateLimitOverrides, connections as Array<Record<string, unknown>>);
+    loadConnectionTokenLimits(connectionRateLimitOverrides);
     const { explicitCount, autoCount } = reconcileEnabledConnections(
       connections as unknown[],
       currentRequestQueueSettings
@@ -518,6 +526,7 @@ export function refreshConnectionRateLimits(connectionId, overrides) {
   } else {
     connectionRateLimitOverrides.set(connectionId, overrides);
   }
+  setConnectionTokenLimits(connectionId, overrides);
   clearPreservedReplacementSettings(connectionId);
   // The operator just restated this connection's limits: forget any cap
   // learned from a 429 body so a bad or stale one cannot outlive the change.
@@ -587,7 +596,9 @@ function getLimiter(provider, connectionId, model = null) {
       const defaults = buildLimiterDefaults();
       const overrides = connectionRateLimitOverrides.get(connectionId);
       // 0/missing overrides fall through to defaults (an rpm of 0 would set
-      // reservoir=0 = depleted forever). TODO: TPM/TPD need own buckets.
+      // reservoir=0 = depleted forever). TPM/TPD are enforced by the
+      // per-connection token buckets (rateLimitManager/tokenBuckets.ts) in
+      // withRateLimit, not by this request-counting limiter.
       if (overrides) Object.assign(defaults, buildOverrideUpdates(overrides));
       const learned = learnedLimits.get(key);
       if (learned?.capRequests && learned.capWindowMs && !hasRpmOverride(connectionId)) {
@@ -688,6 +699,14 @@ export async function withRateLimit(
   }
   const slotStart = Date.now();
   await awaitProviderDefaultSlot(provider, connectionId, signal, budgetForSlot);
+  // Per-connection TPM/TPD buckets: wait (within the same budget) until the
+  // tokens debited by earlier responses roll out of the window.
+  await awaitTokenCapacity(
+    connectionId,
+    model ? `${provider}/${model}` : provider,
+    signal,
+    budgetForSlot === undefined ? undefined : Math.max(0, budgetForSlot - (Date.now() - slotStart))
+  );
   const elapsedSlot = Date.now() - slotStart;
   const remainingForQueue = hasBudget
     ? Math.max(0, remainingBudgetMs - elapsedSlot)
@@ -1146,6 +1165,7 @@ export async function __resetRateLimitManagerForTests() {
   preservedReplacementSettings.clear();
   limiterFactory = defaultLimiterFactory;
   limiterWatchdog.reset();
+  __resetTokenBucketsForTests();
   shutdownHandlersRegistered = false;
 
   for (const key of [...learnedLimits.keys()]) {

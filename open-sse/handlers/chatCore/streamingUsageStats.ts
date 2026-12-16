@@ -14,6 +14,7 @@
 import { recordMissingUsageMetrics, saveRequestUsage } from "@/lib/usageDb";
 import { boundKeyQuotaReservation, recordKeyQuotaUsage } from "@/domain/keyQuota";
 import { recordTokenUsage } from "../../services/tokenLimitCounter.ts";
+import { recordConnectionTokens } from "../../services/rateLimitManager/tokenBuckets.ts";
 import { computeBillableTokens } from "./upstreamTimeouts.ts";
 import { type EffectiveServiceTier } from "./serviceTier.ts";
 import { type AgentContext } from "./agentContext.ts";
@@ -113,4 +114,13 @@ export function recordStreamingUsageStats(
   if (ctx.isCombo && !isObject(usage) && !ctx.emittedOutput) return;
   const counted = isObject(usage) ? usage : isObject(ctx.partialUsage) ? ctx.partialUsage : null;
   recordStreamingBillableTokens(counted, ctx);
+  // Debit the connection's TPM/TPD buckets with what the provider served,
+  // partial usage of an aborted or failed stream included.
+  if (counted) {
+    try {
+      recordConnectionTokens(ctx.connectionId, computeBillableTokens(counted));
+    } catch {
+      // never block the stream on counter recording
+    }
+  }
 }
